@@ -54,6 +54,31 @@ start_sidecars() {
   fi
 }
 
+# Packages that moved from a packaged hcl to a template lose the hcl on upgrade
+# until their own setup renders it again. Every consul reload run by an earlier
+# setup then drops their registration and reassigns the sidecar ports, while
+# their old envoy still holds its port: another sidecar cannot bind it (CO-5090).
+# Render the missing ones up front, as each setup does, so the registrations
+# and ports stay as they were. Existing files are left to their setups.
+render_missing_hcl() {
+  local templates_dir=/etc/zextras/service-discover/templates
+  local template service hcl
+  command -v consul-template >/dev/null 2>&1 || return 0
+  for template in "${templates_dir}"/*-template.hcl; do
+    [[ -f "${template}" ]] || continue
+    service=$(basename "${template}" -template.hcl)
+    hcl="/etc/zextras/service-discover/${service}.hcl"
+    [[ -e "${hcl}" ]] && continue
+    # shellcheck disable=SC2016
+    if env -i PATH=/usr/bin:/bin bash -c 'set -a; [ -r "$1" ] && . "$1"; exec consul-template -once -template "$2:$3"' _ \
+      "/etc/zextras/service-discover/${service}.env" "${template}" "${hcl}" >/dev/null; then
+      echo "Rendered missing ${hcl}"
+    else
+      echo "Cannot render ${hcl}; its setup will retry"
+    fi
+  done
+}
+
 execute_script() {
   SCRIPT="${1}"
   repeated_char 80 "-"
@@ -84,6 +109,7 @@ interactive_menu() {
   check_root
   check_token
   check_folder
+  render_missing_hcl
 
   local input
   input="${1}"
