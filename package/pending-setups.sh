@@ -77,40 +77,50 @@ restart_stopped_consul() {
 # their old envoy still holds its port: another sidecar cannot bind it (CO-5090).
 # Render the missing ones up front, as each setup does, so the registrations
 # and ports stay as they were. Existing files are left to their setups.
-# Only templates that need nothing but their env file can be rendered here
-# (CO-5131). Leave the others to their setups:
+# Some need more than their env file (CO-5131):
 # - carbonio-docs-editor's $METADATA_ placeholders are filled in by its own
-#   generator; consul-template copies them, and Consul rejects the file.
-# - templates reading the Consul KV need a token and LOCAL_IP; without them
-#   consul-template retries for five minutes and then fails.
+#   generator, which keeps the service_id while Consul has the registration.
+# - templates reading the Consul KV need a token and LOCAL_IP. `key` blocks until
+#   the key exists: on a first install, leave those to the setup that writes it.
 render_missing_hcl() {
-  local templates_dir=/etc/zextras/service-discover/templates
-  local template service hcl removed=false
+  local hcl_dir=/etc/zextras/service-discover
+  local docs_editor_hcl="${hcl_dir}/carbonio-docs-editor.hcl"
+  local template service hcl local_ip
   command -v consul-template >/dev/null 2>&1 || return 0
-  for template in "${templates_dir}"/*-template.hcl; do
+  # pending-setups 1.0.26-1.0.28 left this file invalid: every reload fails
+  # shellcheck disable=SC2016
+  if grep -qsF '$METADATA_KEY' "${docs_editor_hcl}"; then
+    rm -f "${docs_editor_hcl}"
+    echo "Removed invalid ${docs_editor_hcl}"
+    restart_stopped_consul
+  fi
+  local_ip=$(hostname -I | tr -s ' ' '\n' | head -n 1)
+  for template in "${hcl_dir}"/templates/*-template.hcl; do
     [[ -f "${template}" ]] || continue
     service=$(basename "${template}" -template.hcl)
-    hcl="/etc/zextras/service-discover/${service}.hcl"
-    # pending-setups 1.0.26-1.0.28 left this file invalid: every reload fails
-    # shellcheck disable=SC2016
-    if grep -qsF '$METADATA_KEY' "${hcl}"; then
-      rm -f "${hcl}"
-      removed=true
-      echo "Removed invalid ${hcl}; its setup will render it"
-    fi
+    hcl="${hcl_dir}/${service}.hcl"
     [[ -e "${hcl}" ]] && continue
-    # shellcheck disable=SC2016
-    grep -qE '\$METADATA_|\{\{.*[( ]key(OrDefault)? ' "${template}" && continue
-    # shellcheck disable=SC2016
-    if env -i PATH=/usr/bin:/bin bash -c 'set -a; [ -r "$1" ] && . "$1"; exec consul-template -once -template "$2:$3"' _ \
-      "/etc/zextras/service-discover/${service}.env" "${template}" "${hcl}" >/dev/null; then
+    if grep -q '(key ' "${template}" &&
+      ! CONSUL_HTTP_TOKEN="${SETUP_CONSUL_TOKEN}" timeout 5 consul kv get "carbonio-videoserver/meta/${local_ip}/service_id" >/dev/null 2>&1; then
+      continue
+    fi
+    if render_hcl "${service}" "${template}" "${hcl}" "${local_ip}" >/dev/null; then
       echo "Rendered missing ${hcl}"
     else
       echo "Cannot render ${hcl}; its setup will retry"
     fi
   done
-  [[ "${removed}" == true ]] && restart_stopped_consul
-  return 0
+}
+
+# The token goes through stdin, to keep it out of the process list
+render_hcl() {
+  # shellcheck disable=SC2016
+  if grep -q '\$METADATA_' "$2"; then
+    timeout 30 python3 /usr/lib/carbonio-docs-routes-generator.py add -s "$1" -p service_id -d /etc/carbonio/docs-editor/service-discover/
+  else
+    env -i PATH=/usr/bin:/bin LOCAL_IP="$4" bash -c 'set -a; read -r CONSUL_HTTP_TOKEN; [ -r "$1" ] && . "$1"; exec timeout 30 consul-template -once -template "$2:$3"' _ \
+      "/etc/zextras/service-discover/$1.env" "$2" "$3" <<<"${SETUP_CONSUL_TOKEN}"
+  fi
 }
 
 execute_script() {
