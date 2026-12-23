@@ -118,7 +118,7 @@ render_hcl() {
   if grep -q '\$METADATA_' "$2"; then
     timeout 30 python3 /usr/lib/carbonio-docs-routes-generator.py add -s "$1" -p service_id -d /etc/carbonio/docs-editor/service-discover/
   else
-    env -i PATH=/usr/bin:/bin LOCAL_IP="$4" bash -c 'set -a; read -r CONSUL_HTTP_TOKEN; [ -r "$1" ] && . "$1"; exec timeout 30 consul-template -once -template "$2:$3"' _ \
+    env -i PATH=/usr/bin:/bin LOCAL_IP="$4" bash -c 'set -a; read -r CONSUL_HTTP_TOKEN; [ -r "$1" ] && . "$1"; exec timeout -s INT 30 consul-template -once -template "$2:$3"' _ \
       "/etc/zextras/service-discover/$1.env" "$2" "$3" <<<"${SETUP_CONSUL_TOKEN}"
   fi
 }
