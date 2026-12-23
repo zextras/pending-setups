@@ -60,6 +60,12 @@ start_sidecars() {
 # their old envoy still holds its port: another sidecar cannot bind it (CO-5090).
 # Render the missing ones up front, as each setup does, so the registrations
 # and ports stay as they were. Existing files are left to their setups.
+# Only templates that need nothing but their env file can be rendered here
+# (CO-5131). Leave the others to their setups:
+# - carbonio-docs-editor's $METADATA_ placeholders are filled in by its own
+#   generator; consul-template copies them, and Consul rejects the file.
+# - templates reading the Consul KV need a token and LOCAL_IP; without them
+#   consul-template retries for five minutes and then fails.
 render_missing_hcl() {
   local templates_dir=/etc/zextras/service-discover/templates
   local template service hcl
@@ -68,7 +74,15 @@ render_missing_hcl() {
     [[ -f "${template}" ]] || continue
     service=$(basename "${template}" -template.hcl)
     hcl="/etc/zextras/service-discover/${service}.hcl"
+    # pending-setups 1.0.26-1.0.28 left this file invalid: every reload fails
+    # shellcheck disable=SC2016
+    if grep -qsF '$METADATA_KEY' "${hcl}"; then
+      rm -f "${hcl}"
+      echo "Removed invalid ${hcl}; its setup will render it"
+    fi
     [[ -e "${hcl}" ]] && continue
+    # shellcheck disable=SC2016
+    grep -qE '\$METADATA_|\{\{.*[( ]key(OrDefault)? ' "${template}" && continue
     # shellcheck disable=SC2016
     if env -i PATH=/usr/bin:/bin bash -c 'set -a; [ -r "$1" ] && . "$1"; exec consul-template -once -template "$2:$3"' _ \
       "/etc/zextras/service-discover/${service}.env" "${template}" "${hcl}" >/dev/null; then
