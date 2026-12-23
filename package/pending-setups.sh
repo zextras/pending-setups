@@ -54,6 +54,23 @@ start_sidecars() {
   fi
 }
 
+# Consul exits on an invalid hcl, and systemd only retries it every 15 seconds:
+# start it again and wait for a leader, or the first setup cannot reach it.
+restart_stopped_consul() {
+  [[ -d /run/systemd/system ]] || return 0
+  systemctl is-active --quiet service-discover.service && return 0
+  echo "Consul is not running, restarting service-discover.service"
+  if systemctl restart service-discover.service; then
+    local deadline=$((SECONDS + 60))
+    while ((SECONDS < deadline)); do
+      CONSUL_HTTP_TOKEN="${SETUP_CONSUL_TOKEN}" timeout 5 consul operator raft list-peers >/dev/null 2>&1 && return 0
+      sleep 1
+    done
+  fi
+  echo "Consul is not available, no setup was run. Check: journalctl -u service-discover.service"
+  exit 1
+}
+
 # Packages that moved from a packaged hcl to a template lose the hcl on upgrade
 # until their own setup renders it again. Every consul reload run by an earlier
 # setup then drops their registration and reassigns the sidecar ports, while
@@ -68,7 +85,7 @@ start_sidecars() {
 #   consul-template retries for five minutes and then fails.
 render_missing_hcl() {
   local templates_dir=/etc/zextras/service-discover/templates
-  local template service hcl
+  local template service hcl removed=false
   command -v consul-template >/dev/null 2>&1 || return 0
   for template in "${templates_dir}"/*-template.hcl; do
     [[ -f "${template}" ]] || continue
@@ -78,6 +95,7 @@ render_missing_hcl() {
     # shellcheck disable=SC2016
     if grep -qsF '$METADATA_KEY' "${hcl}"; then
       rm -f "${hcl}"
+      removed=true
       echo "Removed invalid ${hcl}; its setup will render it"
     fi
     [[ -e "${hcl}" ]] && continue
@@ -91,6 +109,8 @@ render_missing_hcl() {
       echo "Cannot render ${hcl}; its setup will retry"
     fi
   done
+  [[ "${removed}" == true ]] && restart_stopped_consul
+  return 0
 }
 
 execute_script() {
